@@ -530,8 +530,13 @@ def apply_customer_item_names(doc, method=None):
 # Batch availability control (your new requirement)
 # ---------------------------------------------------------------------
 def _is_stock_affecting(doc):
-    """Delivery Note always affects stock. Sales Invoice only when update_stock=1."""
-    return (doc.doctype == "Delivery Note") or (doc.doctype == "Sales Invoice" and getattr(doc, "update_stock", 0))
+    """Custom available-balance control applies only to stock-updating invoices.
+
+    Delivery Notes use ERPNext's warehouse/batch/ledger validation and stock
+    posting.  Their physical availability must not be blocked by the separate
+    devp_custom ``available_batch_qty`` allowance.
+    """
+    return doc.doctype == "Sales Invoice" and bool(getattr(doc, "update_stock", 0))
 
 def _row_stock_qty(it):
     """Use stock_qty if present; fallback to qty * conversion_factor (Stock UOM)."""
@@ -552,7 +557,7 @@ def _collect_requested_by_batch(doc):
     return by_batch
 
 def validate_available_qty(doc, method=None):
-    """Hard validation before submit: cumulative per-batch request must not exceed available_batch_qty."""
+    """Validate the custom allowance only for stock-updating Sales Invoices."""
     if not _is_stock_affecting(doc):
         return
 
@@ -651,7 +656,8 @@ def _apply_available_qty(doc, sign):
     sign = -1 on submit (consume), +1 on cancel (revert).
     Aggregates per-batch, checks for negative availability and updates atomically.
     """
-    # Optional: if you have a function _is_stock_affecting(doc), use it; otherwise assume True
+    # Delivery Note physical quantities are validated and posted by ERPNext.
+    # Never apply the independent devp_custom allowance to that transaction.
     try:
         is_stock = _is_stock_affecting(doc)
         if not is_stock:
@@ -698,7 +704,9 @@ def _apply_available_qty(doc, sign):
         frappe.db.set_value("Batch", bno, "available_batch_qty", val, update_modified=False)
 
     # option: clear cached docs so subsequent reads get fresh values
-    frappe.local.cache().delete_value("doctype_batch_avails") if hasattr(frappe.local, "cache") else None
+    # Batch availability is a Redis-backed Frappe cache key.  frappe.local.cache
+    # is a request-local dictionary, not a callable cache client.
+    frappe.cache.delete_value("doctype_batch_avails")
 
 def consume_available_qty(doc, method=None):
     print("I am inside consume available qty")

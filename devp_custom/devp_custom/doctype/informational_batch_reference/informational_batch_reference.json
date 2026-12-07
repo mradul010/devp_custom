@@ -1,0 +1,48 @@
+{
+ "doctype": "DocType",
+ "editable_grid": 1,
+ "field_order": ["item_row", "item_row_number", "batch_no", "manufacturing_date", "expiry_date"],
+ "fields": [
+  {
+   "fieldname": "item_row",
+   "fieldtype": "Data",
+   "hidden": 1,
+   "label": "Item Row ID",
+   "print_hide": 1,
+   "reqd": 1
+  },
+  {
+   "allow_on_submit": 1,
+   "fieldname": "item_row_number",
+   "fieldtype": "Int",
+   "label": "Item Row",
+   "read_only": 1
+  },
+  {
+   "allow_on_submit": 1,
+   "fieldname": "batch_no",
+   "fieldtype": "Link",
+   "label": "Informational Batch Number",
+   "options": "Batch",
+   "reqd": 1
+  },
+  {
+   "allow_on_submit": 1,
+   "fieldname": "manufacturing_date",
+   "fieldtype": "Date",
+   "label": "Batch Manufacturing Date"
+  },
+  {
+   "allow_on_submit": 1,
+   "fieldname": "expiry_date",
+   "fieldtype": "Date",
+   "label": "Batch Expiry Date"
+  }
+ ],
+ "istable": 1,
+ "module": "Devp Custom",
+ "name": "Informational Batch Reference",
+ "permissions": [],
+ "sort_field": "idx",
+ "sort_order": "ASC"
+}

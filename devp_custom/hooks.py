@@ -62,11 +62,6 @@ doc_events = {
         "on_submit": "devp_custom.api.auto_set_item_code_on_submit",
     },
 
-    # Line-level overrides
-    "Sales Invoice Item": {
-        "validate": "devp_custom.overrides.sales_invoice_item.calculate_amount",
-    },
-
     # Batch-size warning (non-blocking) on SI validate
     "Work Order": {
         "validate": "devp_custom.api.validate_work_order_batch_size",
@@ -76,18 +71,24 @@ doc_events = {
             "devp_custom.submitted_sales.load_batch_allocations",
             "devp_custom.submitted_payment_schedule.load_payment_schedule_state",
         ],
-        "before_print": "devp_custom.submitted_sales.show_posted_batches_in_print",
+        "after_mapping": "devp_custom.informational_batch_reference.copy_delivery_note_references",
+        "before_print": [
+            "devp_custom.submitted_sales.show_posted_batches_in_print",
+            "devp_custom.informational_batch_reference.prepare_print_references",
+        ],
         "before_update_after_submit": [
             "devp_custom.submitted_sales.validate_submitted_edit",
+            "devp_custom.informational_batch_reference.validate_references",
             "devp_custom.submitted_payment_schedule.validate_payment_schedule_update",
         ],
         "autoname": "devp_custom.sales_invoice.autoname",
         # keep your existing validate and add the manual-name validator
         "validate": [
-            "devp_custom.api.validate_sales_invoice_batch_size"
+            "devp_custom.api.validate_sales_invoice_batch_size",
+            "devp_custom.informational_batch_reference.validate_references",
         ],
         "before_save": [
-            "devp_custom.api.apply_customer_item_names",
+            "devp_custom.submitted_sales.apply_customer_item_names",
             "devp_custom.submitted_sales.set_draft_batch_dates",
         ],
         # Availability control (affects stock only when update_stock=1)
@@ -101,7 +102,7 @@ doc_events = {
 
     # Apply customer item names
     "Sales Order": {
-        "before_save": "devp_custom.api.apply_customer_item_names",
+        "before_save": "devp_custom.submitted_sales.apply_customer_item_names",
     },
     "Quotation": {
         "before_save": "devp_custom.api.apply_customer_item_names",
@@ -111,8 +112,15 @@ doc_events = {
     "Delivery Note": {
         "before_save": "devp_custom.submitted_sales.set_draft_batch_dates",
         "onload": "devp_custom.submitted_sales.load_batch_allocations",
-        "before_print": "devp_custom.submitted_sales.show_posted_batches_in_print",
-        "before_update_after_submit": "devp_custom.submitted_sales.validate_submitted_edit",
+        "before_print": [
+            "devp_custom.submitted_sales.show_posted_batches_in_print",
+            "devp_custom.informational_batch_reference.prepare_print_references",
+        ],
+        "validate": "devp_custom.informational_batch_reference.validate_references",
+        "before_update_after_submit": [
+            "devp_custom.submitted_sales.validate_submitted_edit",
+            "devp_custom.informational_batch_reference.validate_references",
+        ],
         "before_submit": [
             "devp_custom.api.validate_available_qty",
             "devp_custom.submitted_sales.set_draft_batch_dates",

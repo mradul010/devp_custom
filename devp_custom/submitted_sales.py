@@ -1,6 +1,6 @@
 import frappe
 from frappe import _
-from frappe.utils import getdate
+from frappe.utils import flt, get_datetime, getdate
 
 
 DOCTYPE_ITEMS = {"Sales Invoice": "Sales Invoice Item", "Delivery Note": "Delivery Note Item"}
@@ -13,6 +13,18 @@ BATCH_DATES = {
     "batch_expiry_date": "expiry_date",
 }
 INFORMATIONAL_BATCH = "custom_informational_batch_no"
+
+
+def apply_customer_item_names(doc, method=None):
+    """Apply customer item mappings only while a transaction is editable.
+
+    A submitted invoice may intentionally override the line Item Name.  The
+    mapping helper must not replace that document value during update-after-submit.
+    """
+    if doc.docstatus == 1:
+        return
+    from devp_custom.api import apply_customer_item_names as apply_mapping
+    return apply_mapping(doc, method)
 
 
 def batch_reference_field(doc, row):
@@ -176,6 +188,13 @@ def batch_allocations(doc):
 
 def load_batch_allocations(doc, method=None):
     if doc.docstatus != 1:
+        if doc.doctype == "Delivery Note" and doc.docstatus == 0:
+            legacy_details = {
+                row.name: [{"fieldname": INFORMATIONAL_BATCH, **batch_details(row.get(INFORMATIONAL_BATCH))}]
+                for row in doc.items if row.get(INFORMATIONAL_BATCH)
+            }
+            if legacy_details:
+                doc.set_onload("devp_informational_batch_details", legacy_details)
         return
     data = {}
     informational = {}
@@ -188,12 +207,46 @@ def load_batch_allocations(doc, method=None):
                 field = batch_reference_field(doc, row)
                 informational[row.name] = field
                 details = informational_batch_details(row, field)
+                if doc.doctype == "Delivery Note" and doc.meta.has_field(
+                    "custom_informational_batch_references"
+                ):
+                    details.extend(
+                        {
+                            "fieldname": INFORMATIONAL_BATCH,
+                            "batch_no": ref.batch_no,
+                            "manufacturing_date": ref.manufacturing_date,
+                            "expiry_date": ref.expiry_date,
+                        }
+                        for ref in doc.get("custom_informational_batch_references", [])
+                        if ref.item_row == row.name
+                        and ref.batch_no
+                        and ref.batch_no not in {detail["batch_no"] for detail in details}
+                    )
                 reference_details[row.name] = details
                 set_batch_dates(row, details[0]["batch_no"] if details else None)
             continue
         batches = allocation.batches
         set_batch_dates(row, batches[0] if len(batches) == 1 else None)
-        if reference := row.get(INFORMATIONAL_BATCH):
+        # A Delivery Note may have both a posted physical allocation and
+        # independent informational references.  Keep the two sources
+        # separate while loading the submitted form; physical allocation
+        # dates must not replace the informational reference details.
+        if doc.doctype == "Delivery Note" and doc.meta.has_field(
+            "custom_informational_batch_references"
+        ):
+            refs = [
+                {
+                    "fieldname": INFORMATIONAL_BATCH,
+                    "batch_no": ref.batch_no,
+                    "manufacturing_date": ref.manufacturing_date,
+                    "expiry_date": ref.expiry_date,
+                }
+                for ref in doc.get("custom_informational_batch_references", [])
+                if ref.item_row == row.name and ref.batch_no
+            ]
+            if refs:
+                reference_details[row.name] = refs
+        elif reference := row.get(INFORMATIONAL_BATCH):
             reference_details[row.name] = [{"fieldname": INFORMATIONAL_BATCH, **batch_details(reference)}]
         data[row.name] = {
             "show": bool(batches or row.batch_no or (
@@ -241,20 +294,22 @@ def set_batch_dates(row, batch_no):
 
 
 def set_draft_batch_dates(doc, method=None):
+    if doc.docstatus != 0:
+        return
     bundles = list({row.serial_and_batch_bundle for row in doc.items if row.serial_and_batch_bundle})
     entries = bundle_batches(bundles)
     for row in doc.items:
         batches = entries.get(row.serial_and_batch_bundle, ())
         batch_no = next(iter(batches)) if len(batches) == 1 else row.batch_no if not batches else None
-        if row.get(INFORMATIONAL_BATCH):
-            if (
-                doc.is_return or row.serial_and_batch_bundle or row.batch_no
-                or (doc.doctype == "Sales Invoice" and doc.update_stock)
-                or (doc.doctype == "Delivery Note" and frappe.get_cached_value("Item", row.item_code, "is_stock_item"))
-            ):
+        if reference := row.get(INFORMATIONAL_BATCH):
+            uses_stock_batch = bool(row.serial_and_batch_bundle or row.batch_no)
+            if doc.doctype == "Sales Invoice" and (doc.is_return or uses_stock_batch or doc.update_stock):
                 row.set(INFORMATIONAL_BATCH, None)
-            else:
-                batch_no = row.get(INFORMATIONAL_BATCH)
+            elif not (doc.is_return or uses_stock_batch):
+                # Informational references never populate the stock batch field.
+                # Their master dates are still safe to snapshot on the item row,
+                # including for stock items on a draft Delivery Note.
+                batch_no = reference
         set_batch_dates(row, batch_no)
 
 
@@ -295,12 +350,28 @@ def validate_submitted_edit(doc, method=None):
             field for field in ("batch_no", INFORMATIONAL_BATCH)
             if (row.get(field) or "") != (old_row.get(field) or "")
         }
+        if doc.doctype == "Delivery Note" and INFORMATIONAL_BATCH in changed:
+            doc.check_permission("submit")
         if row.name in allocations:
-            if changed:
+            if changed and not (
+                doc.doctype == "Delivery Note" and changed == {INFORMATIONAL_BATCH}
+            ):
                 frappe.throw(_(
                     "Row {0}: This batch is linked to stock. Use Posted Batch Correction to amend "
                     "the stock document."
                 ).format(row.idx))
+            if doc.doctype == "Delivery Note" and changed == {INFORMATIONAL_BATCH}:
+                # This is an informational edit even when the row also has a
+                # posted physical allocation.  Validate the selected Batch,
+                # but never replace the physical batch or bundle.
+                informational_batch = row.get(INFORMATIONAL_BATCH)
+                item_code = (
+                    row.item_code
+                    if frappe.get_cached_value("Item", row.item_code, "has_batch_no")
+                    else None
+                )
+                if informational_batch:
+                    validate_batch_reference(doc, row, informational_batch, item_code)
             posted = allocations[row.name].batches
             set_batch_dates(row, posted[0] if len(posted) == 1 else None)
         else:
@@ -310,8 +381,121 @@ def validate_submitted_edit(doc, method=None):
             batch_no = row.get(field) if field else None
             if changed and batch_no:
                 validate_batch_reference(doc, row, batch_no, old_row.item_code if field == "batch_no" else None)
-            details = informational_batch_details(row, field)
-            set_batch_dates(row, details[0]["batch_no"] if details else None)
+            # Selecting a different batch refreshes its master dates.  If only
+            # an informational date was corrected, preserve that authorized
+            # correction instead of overwriting it during update-after-submit.
+            if changed:
+                details = informational_batch_details(row, field)
+                set_batch_dates(row, details[0]["batch_no"] if details else None)
+
+
+@frappe.whitelist()
+def correct_submitted_delivery_note_batch(
+    delivery_note: str,
+    item_row: str,
+    old_batch: str,
+    new_batch: str,
+    modified: str | None = None,
+):
+    """Cancel and amend one submitted Delivery Note with a new physical Batch.
+
+    The operation deliberately uses the normal document lifecycle.  Cancelling
+    the original reverses its stock and bundle allocation; submitting the
+    amendment creates a fresh bundle and posts the replacement batch.  Any
+    exception rolls back the request transaction.
+    """
+    doc = frappe.get_doc("Delivery Note", delivery_note)
+    doc.check_permission("read")
+    doc.check_permission("cancel")
+    doc.check_permission("amend")
+    if doc.docstatus != 1:
+        frappe.throw(_("Delivery Note {0} must be submitted.").format(delivery_note))
+    if modified:
+        expected_modified = get_datetime(modified)
+        current_modified = get_datetime(doc.modified)
+        if expected_modified != current_modified:
+            frappe.logger("devp_custom").warning(
+                "Physical Batch Correction concurrency conflict: %s",
+                {
+                    "api_method": "devp_custom.submitted_sales.correct_submitted_delivery_note_batch",
+                    "delivery_note": delivery_note,
+                    "expected_modified": modified,
+                    "expected_type": type(modified).__name__,
+                    "expected_normalized": repr(expected_modified),
+                    "database_modified": doc.modified,
+                    "database_type": type(doc.modified).__name__,
+                    "database_normalized": repr(current_modified),
+                    "item_row": item_row,
+                    "old_batch": old_batch,
+                    "requested_batch": new_batch,
+                    "database_batch": next(
+                        (item.batch_no for item in doc.items if item.name == item_row), None
+                    ),
+                },
+            )
+            frappe.throw(_("The Delivery Note has changed. Reload it and try again."))
+    if not isinstance(old_batch, str) or not isinstance(new_batch, str):
+        frappe.throw(_("Physical Batch correction requires Batch IDs, not Batch objects."))
+    old_batch = old_batch.strip()
+    new_batch = new_batch.strip()
+    if not new_batch or new_batch == old_batch:
+        frappe.throw(_("Select a different physical Batch."))
+
+    row = next((item for item in doc.items if item.name == item_row), None)
+    if not row:
+        frappe.throw(_("The selected Delivery Note Item row no longer exists."))
+    if not row.warehouse:
+        frappe.throw(_("Row {0}: Warehouse is required for a physical Batch correction.").format(row.idx))
+
+    allocations = batch_allocations(doc)
+    allocation = allocations.get(row.name)
+    if not allocation:
+        frappe.throw(_("Row {0}: No posted stock allocation was found.").format(row.idx))
+    posted_batches = allocation.batches or []
+    if len(posted_batches) != 1 or posted_batches[0] != old_batch:
+        frappe.throw(_("The Delivery Note has changed. Reload it and try again."))
+    external = [voucher for voucher in allocation.vouchers if voucher != (doc.doctype, doc.name)]
+    if external:
+        frappe.throw(_(
+            "Row {0}: This stock allocation is linked to another document. Resolve linked documents first."
+        ).format(row.idx))
+
+    batch = validate_batch_reference(doc, row, new_batch, row.item_code)
+    from erpnext.stock.doctype.batch.batch import get_batch_qty
+
+    available = flt(get_batch_qty(new_batch, row.warehouse))
+    required = flt(row.stock_qty or row.qty)
+    if available < required:
+        frappe.throw(_(
+            "Row {0}: Batch {1} has only {2} available in {3}; {4} is required."
+        ).format(row.idx, new_batch, available, row.warehouse, required))
+
+    # Standard cancel/amend/submit lifecycle.  Do not db_set any stock or
+    # bundle records directly; ERPNext creates and cancels those records.
+    original_name = doc.name
+    doc.cancel()
+    amended = frappe.copy_doc(doc)
+    amended.name = None
+    amended.amended_from = original_name
+    amended.docstatus = 0
+    amended.flags.ignore_validate_update_after_submit = True
+    target = next(item for item in amended.items if item.name == item_row or item.idx == row.idx)
+    target.batch_no = new_batch
+    target.serial_and_batch_bundle = None
+    target.batch_manufacturing_date = batch.manufacturing_date
+    target.batch_expiry_date = batch.expiry_date
+    amended.insert()
+    amended.submit()
+    amended.reload()
+    corrected = next(item for item in amended.items if item.idx == row.idx)
+    return {
+        "name": amended.name,
+        "amended_from": original_name,
+        "batch_no": corrected.batch_no,
+        "serial_and_batch_bundle": corrected.serial_and_batch_bundle,
+        "batch_manufacturing_date": corrected.batch_manufacturing_date,
+        "batch_expiry_date": corrected.batch_expiry_date,
+    }
 
 
 def validate_batch_reference(doc, row, batch_no, item_code):
@@ -322,6 +506,7 @@ def validate_batch_reference(doc, row, batch_no, item_code):
         frappe.throw(_("Row {0}: Select an enabled batch belonging to Item {1}.").format(row.idx, item_code))
     if not doc.is_return and batch.expiry_date and getdate(batch.expiry_date) < getdate(doc.posting_date):
         frappe.throw(_("Row {0}: The batch was expired on the posting date.").format(row.idx))
+    return batch
 
 
 def get_selectable_batch(batch_no):

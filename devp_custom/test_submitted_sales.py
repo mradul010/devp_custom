@@ -2,6 +2,7 @@ import frappe
 from erpnext.accounts.doctype.payment_entry.payment_entry import get_payment_entry
 from erpnext.accounts.doctype.sales_invoice.sales_invoice import make_delivery_note
 from erpnext.accounts.utils import get_fiscal_year
+from erpnext.stock.doctype.delivery_note.delivery_note import make_sales_invoice
 from erpnext.stock.doctype.stock_entry.stock_entry_utils import make_stock_entry
 from erpnext.stock.serial_batch_bundle import SerialBatchCreation
 from frappe.desk.form.load import run_onload
@@ -9,6 +10,7 @@ from frappe.desk.form.save import savedocs
 from frappe.tests import IntegrationTestCase, set_user
 from frappe.utils import add_days, getdate, today
 
+from devp_custom.informational_batch_reference import REFERENCES, references_by_item
 from devp_custom.submitted_sales import INFORMATIONAL_BATCH, get_batch_dates
 from devp_custom.submitted_payment_schedule import preview_payment_schedule
 
@@ -36,7 +38,7 @@ class TestSubmittedSales(IntegrationTestCase):
         if not get_fiscal_year(today(), company=cls.company.name, raise_on_missing=False):
             year = getdate().year
             frappe.get_doc(
-                doctype="Fiscal Year", year=f"Submitted Sales {year}",
+                doctype="Fiscal Year", year=f"Submitted Sales {year} {cls.company.abbr}",
                 year_start_date=f"{year}-01-01", year_end_date=f"{year}-12-31",
                 companies=[{"company": cls.company.name}],
             ).insert()
@@ -115,13 +117,43 @@ class TestSubmittedSales(IntegrationTestCase):
             child = f"{parent} Item"
             child_meta = frappe.get_meta(child)
             self.assertTrue(child_meta.get_field("description").allow_on_submit)
-            self.assertFalse(frappe.get_meta(parent).get_field("items").allow_on_submit)
+            if parent == "Sales Invoice":
+                self.assertTrue(child_meta.get_field("item_name").allow_on_submit)
+                self.assertTrue(child_meta.get_field("item_name").in_list_view)
+                for fieldname in ("item_name", "description", "customer_description", "batch_no",
+                                  "batch_manufacturing_date", "batch_expiry_date"):
+                    setter = frappe.db.get_value("Property Setter", {
+                        "doc_type": child, "field_name": fieldname,
+                        "property": "allow_on_submit",
+                    }, ["property_type", "value"], as_dict=True)
+                    self.assertEqual((setter.property_type, setter.value), ("Check", "1"))
+                for fieldname in ("item_code", "qty", "uom", "conversion_factor", "rate", "amount"):
+                    self.assertFalse(child_meta.get_field(fieldname).allow_on_submit)
+            if parent == "Sales Invoice":
+                self.assertTrue(frappe.get_meta(parent).get_field("items").allow_on_submit)
+            else:
+                self.assertFalse(frappe.get_meta(parent).get_field("items").allow_on_submit)
             fieldnames = [field.fieldname for field in child_meta.fields]
             self.assertLess(fieldnames.index("custom_posted_batches"), fieldnames.index("description"))
-            self.assertIn("devp_informational_batch_rows", child_meta.get_field("custom_posted_batches").depends_on)
+            condition = child_meta.get_field("custom_posted_batches").depends_on
+            if parent == "Delivery Note":
+                self.assertEqual(condition, "item_code")
+            else:
+                self.assertIn("devp_informational_batch_rows", condition)
+            reference_table = frappe.get_meta(parent).get_field(REFERENCES)
+            self.assertEqual(reference_table.options, "Informational Batch Reference")
+            self.assertTrue(reference_table.allow_on_submit)
+            self.assertTrue(reference_table.no_copy)
+            info = frappe.get_meta(child).get_field(INFORMATIONAL_BATCH)
+            if parent == "Delivery Note":
+                self.assertFalse(info.hidden)
+                self.assertTrue(info.in_list_view)
+                self.assertEqual(info.label, "Informational Batch No")
+            else:
+                self.assertTrue(info.hidden)
             for fieldname in ("batch_manufacturing_date", "batch_expiry_date"):
                 field = frappe.get_meta(child).get_field(fieldname)
-                self.assertTrue(field.read_only)
+                self.assertFalse(field.read_only)
                 self.assertTrue(field.allow_on_submit)
                 self.assertTrue(frappe.db.get_value(
                     "Custom Field", {"dt": child, "fieldname": fieldname}, "allow_on_submit"
@@ -132,6 +164,14 @@ class TestSubmittedSales(IntegrationTestCase):
             self.assertTrue(frappe.db.get_value(
                 "Custom Field", {"dt": "Sales Invoice", "fieldname": fieldname}, "allow_on_submit"
             ))
+        self.assertFalse(frappe.get_meta("Sales Invoice").get_field("transporter_name").read_only)
+        for fieldname in ("transporter", "transporter_name", "gst_transporter_id", "driver", "driver_name",
+                          "lr_no", "lr_date", "vehicle_no", "distance", "mode_of_transport", "gst_vehicle_type"):
+            setter = frappe.db.get_value("Property Setter", {
+                "doc_type": "Sales Invoice", "field_name": fieldname,
+                "property": "allow_on_submit",
+            }, ["property_type", "value"], as_dict=True)
+            self.assertEqual((setter.property_type, setter.value), ("Check", "1"))
 
     def test_informational_sales_invoice_batch_and_descriptions(self):
         item = self.make_item(batched=True)
@@ -153,9 +193,11 @@ class TestSubmittedSales(IntegrationTestCase):
         quantity, rate, total, outstanding = (
             invoice.items[0].qty, invoice.items[0].rate, invoice.grand_total, invoice.outstanding_amount
         )
+        item_master_name = frappe.db.get_value("Item", item, "item_name")
         other_description = invoice.items[1].description
 
         invoice.items[0].batch_no = replacement.name
+        invoice.items[0].item_name = "Submitted invoice line name"
         invoice.items[0].batch_expiry_date = "1900-01-01"
         invoice.items[0].description = "<p>Edited <strong>description</strong></p>"
         invoice.items[0].customer_description = "Updated customer description"
@@ -169,6 +211,8 @@ class TestSubmittedSales(IntegrationTestCase):
         self.assertLess(invoice.grand_total, 50_000)
         self.assertFalse(invoice.ewaybill)
         self.assertEqual(invoice.items[0].batch_no, replacement.name)
+        self.assertEqual(invoice.items[0].item_name, "Submitted invoice line name")
+        self.assertEqual(frappe.db.get_value("Item", item, "item_name"), item_master_name)
         self.assertEqual(getdate(invoice.items[0].batch_expiry_date), getdate(replacement.expiry_date))
         self.assertEqual(invoice.items[0].description, "<p>Edited <strong>description</strong></p>")
         self.assertEqual(invoice.items[1].description, other_description)
@@ -328,6 +372,150 @@ class TestSubmittedSales(IntegrationTestCase):
             invoice.items[1].name: [second.name],
         })
         self.assertEqual(details[invoice.items[0].name][1]["expiry_date"], getdate(legacy.expiry_date))
+
+    def test_delivery_note_informational_references_workflow(self):
+        item = self.make_item(batched=True)
+        posted, first, second, replacement = [self.make_batch(item) for _ in range(4)]
+        make_stock_entry(
+            item_code=item, qty=10, to_warehouse=self.warehouse,
+            rate=25, batch_no=posted.name, company=self.company.name,
+        )
+        note = self.make_voucher("Delivery Note", item, batches={posted.name: -1})
+        other = self.make_voucher("Delivery Note", item, batches={posted.name: -1})
+        note.append("items", other.items[0].as_dict() | {"idx": 2})
+
+        # Use the same temporary item row identifiers Desk uses before a first save.
+        note.name = "new-delivery-note-test"
+        note.set("__islocal", 1)
+        for idx, row in enumerate(note.items, start=1):
+            row.name = f"new-delivery-note-item-{idx}"
+        dates = get_batch_dates(first.name)
+        note.append(REFERENCES, dict(item_row=note.items[0].name, batch_no=first.name, **dates))
+        note.append(REFERENCES, dict(item_row=note.items[0].name, batch_no=second.name))
+        note.append(REFERENCES, dict(item_row=note.items[1].name, batch_no=first.name, **dates))
+        frappe.response.docs = []
+        savedocs(note.as_json(), "Save")
+        note = frappe.get_doc("Delivery Note", frappe.response.docs[0]["name"])
+        first_row, second_row = [row.name for row in note.items]
+        self.assertEqual(list(references_by_item(note)[first_row]), [first.name, second.name])
+        self.assertEqual(list(references_by_item(note)[second_row]), [first.name])
+        self.assertEqual(
+            getdate(references_by_item(note)[first_row][first.name]["manufacturing_date"]),
+            getdate(first.manufacturing_date),
+        )
+        self.assertEqual(
+            getdate(references_by_item(note)[first_row][first.name]["expiry_date"]), getdate(first.expiry_date)
+        )
+        self.assertEqual(references_by_item(note)[first_row][second.name]["expiry_date"], getdate(second.expiry_date))
+
+        note.submit().reload()
+        before = self.ledger(note)
+        self.assertTrue(before["Stock Ledger Entry"])
+        bundle_names = [row.serial_and_batch_bundle for row in note.items]
+        bundles = [frappe.get_doc("Serial and Batch Bundle", name).as_dict() for name in bundle_names]
+        total = note.grand_total
+        ref = note.get(REFERENCES)[0]
+        ref.batch_no = replacement.name
+        ref.manufacturing_date = add_days(today(), -30)
+        ref.expiry_date = add_days(today(), 35)
+        note.append(REFERENCES, dict(item_row=first_row, batch_no=posted.name))
+        with set_user(self.make_operator("Delivery User")):
+            self.update_from_desk(note)
+        self.assertEqual(note.docstatus, 1)
+        self.assertEqual(note.grand_total, total)
+        self.assertEqual(self.ledger(note), before)
+        self.assertEqual([row.serial_and_batch_bundle for row in note.items], bundle_names)
+        self.assertEqual([frappe.get_doc("Serial and Batch Bundle", name).as_dict() for name in bundle_names], bundles)
+        updated = references_by_item(note)[first_row][replacement.name]
+        self.assertEqual(updated["manufacturing_date"], getdate(add_days(today(), -30)))
+        self.assertEqual(updated["expiry_date"], getdate(add_days(today(), 35)))
+
+        operator = self.make_operator("Accounts User")
+        note.get(REFERENCES)[0].expiry_date = add_days(today(), 40)
+        with set_user(operator), self.assertRaises(frappe.PermissionError):
+            note.save()
+        note.reload()
+        self.assertEqual(references_by_item(note)[first_row][replacement.name], updated)
+
+        invoice = make_sales_invoice(note.name)
+        invoice.run_method("after_mapping", note)
+        self.assertEqual(len(invoice.get(REFERENCES)), 4)
+        invoice.insert().reload()
+        expected = {first_row: {replacement.name, second.name, posted.name}, second_row: {first.name}}
+        for row in invoice.items:
+            self.assertEqual(set(references_by_item(invoice)[row.name]), expected[row.dn_detail])
+            self.assertNotIn(row.batch_no, {first.name, second.name, replacement.name})
+            if row.dn_detail == first_row:
+                self.assertEqual(references_by_item(invoice)[row.name][replacement.name], updated)
+        invoice.submit().reload()
+        self.assertFalse(self.ledger(invoice)["Stock Ledger Entry"])
+
+        for voucher, print_format in ((note, "Standard"), (invoice, "Standard"), (invoice, "GST Tax Invoice")):
+            html = frappe.get_print(voucher.doctype, voucher.name, print_format, no_letterhead=True)
+            heading = "Informational Batch Number" if print_format == "Standard" else "Informational Batch References"
+            with self.subTest(doctype=voucher.doctype, print_format=print_format):
+                self.assertTrue(heading in html, "Missing informational batch heading")
+                for label in ("Batch Manufacturing Date", "Batch Expiry Date"):
+                    self.assertTrue(label in html, f"Missing {label}")
+                for batch in (first, second, replacement):
+                    self.assertTrue(batch.name in html, f"Missing batch {batch.name}")
+                for field in ("manufacturing_date", "expiry_date"):
+                    self.assertTrue(frappe.format_value(updated[field], {"fieldtype": "Date"}) in html,
+                                    f"Missing {field} override")
+
+    def test_delivery_note_rejects_duplicate_and_wrong_item_references(self):
+        item = self.make_item(batched=True)
+        first = self.make_batch(item)
+        wrong_item = self.make_batch(self.make_item(batched=True))
+        note = self.make_voucher("Delivery Note", item).insert()
+        row_id = note.items[0].name
+        note.append(REFERENCES, dict(item_row=row_id, batch_no=wrong_item.name))
+        with self.assertRaisesRegex(frappe.ValidationError, "belonging to Item"):
+            note.save()
+        note.reload()
+        for _ in range(2):
+            note.append(REFERENCES, dict(item_row=row_id, batch_no=first.name))
+        with self.assertRaisesRegex(frappe.ValidationError, "already has an informational reference"):
+            note.save()
+
+    def test_draft_delivery_note_references_do_not_require_batch_stock(self):
+        item = self.make_item(batched=True)
+        first, replacement, second, legacy = [self.make_batch(item) for _ in range(4)]
+        replacement.manufacturing_date = add_days(today(), -20)
+        replacement.expiry_date = add_days(today(), 120)
+        replacement.save()
+
+        note = self.make_voucher("Delivery Note", item)
+        note.items[0].set(INFORMATIONAL_BATCH, legacy.name)
+        note.insert().reload()
+        row = note.items[0]
+        self.assertEqual(row.get(INFORMATIONAL_BATCH), legacy.name)
+        run_onload(note)
+        legacy_details = note.get_onload("devp_informational_batch_details")[row.name][0]
+        self.assertEqual(legacy_details["manufacturing_date"], getdate(legacy.manufacturing_date))
+        self.assertEqual(legacy_details["expiry_date"], getdate(legacy.expiry_date))
+        for batch in (first, second):
+            note.append(REFERENCES, dict(item_row=row.name, batch_no=batch.name))
+        note.save().reload()
+        existing = note.get(REFERENCES)
+        self.assertEqual(existing[0].manufacturing_date, getdate(first.manufacturing_date))
+        self.assertEqual(existing[0].expiry_date, getdate(first.expiry_date))
+        existing[0].batch_no = replacement.name
+        note.remove(existing[1])
+        note.save().reload()
+        self.assertEqual(note.docstatus, 0)
+        self.assertEqual(references_by_item(note)[row.name], {
+            replacement.name: {"batch_no": replacement.name, **get_batch_dates(replacement.name)},
+        })
+        self.assertFalse(note.items[0].batch_no)
+        self.assertFalse(note.items[0].serial_and_batch_bundle)
+        self.assertFalse(self.ledger(note)["Stock Ledger Entry"])
+
+        # The same zero-stock Batch is still rejected if used as an actual allocation.
+        note.items[0].use_serial_batch_fields = 1
+        note.items[0].batch_no = replacement.name
+        with self.assertRaisesRegex(frappe.ValidationError, r"(?i)(insufficient|negative stock|not available)"):
+            note.submit()
 
     def test_stock_vouchers_keep_the_posted_allocation(self):
         item = self.make_item(batched=True)
