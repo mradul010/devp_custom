@@ -39,7 +39,10 @@
             if (doc.doctype === "Delivery Note") filters.is_inward = 1;
         }
         return {
-            query: "erpnext.controllers.queries.get_batch_no",
+            // Delivery Note only: retain ERPNext's stock/warehouse/date
+            // eligibility, then apply devp_custom's available_batch_qty
+            // dropdown restriction server-side.
+            query: "devp_custom.submitted_sales.get_delivery_note_batch_no",
             filters,
         };
     };

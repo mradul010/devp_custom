@@ -15,6 +15,62 @@ BATCH_DATES = {
 INFORMATIONAL_BATCH = "custom_informational_batch_no"
 
 
+@frappe.whitelist()
+@frappe.validate_and_sanitize_search_inputs
+def get_delivery_note_batch_no(doctype, txt, searchfield, start, page_len, filters):
+    """Return Delivery Note batches using only the custom available allowance.
+
+    This is a dropdown query, not stock posting or transaction validation.
+    It intentionally does not call ERPNext's physical-stock batch query,
+    because this independent allowance is the sole quantity condition for the
+    dropdown. ERPNext still validates and posts actual stock when the Delivery
+    Note is saved/submitted.
+    """
+    if isinstance(filters, str):
+        filters = frappe.parse_json(filters)
+    filters = filters or {}
+
+    # The standard query needs the child-row item context.  Returning no rows
+    # is preferable to allowing a parent-document or incomplete context to
+    # broaden the batch search.
+    if not filters.get("item_code"):
+        return []
+
+    query_filters = {
+        "item": filters["item_code"],
+        "disabled": 0,
+        "available_batch_qty": [">", 0],
+    }
+
+    # Retain the standard expiry behaviour, but do not impose stock-ledger or
+    # physical-stock quantity filtering on this custom selection list.
+    if not filters.get("include_expired_batches") and filters.get("posting_date"):
+        expiry_filters = [
+            ["Batch", "expiry_date", ">=", filters["posting_date"]],
+            ["Batch", "expiry_date", "is", "not set"],
+        ]
+    else:
+        expiry_filters = None
+
+    if txt:
+        query_filters["name"] = ["like", f"%{txt}%"]
+
+    rows = frappe.get_list(
+        "Batch",
+        filters=query_filters,
+        or_filters=expiry_filters,
+        fields=["name", "available_batch_qty", "manufacturing_date", "expiry_date"],
+        order_by="name asc",
+        start=start,
+        page_length=page_len,
+        ignore_permissions=False,
+    )
+    return [
+        (row.name, row.available_batch_qty, row.manufacturing_date, row.expiry_date)
+        for row in rows
+    ]
+
+
 def apply_customer_item_names(doc, method=None):
     """Apply customer item mappings only while a transaction is editable.
 
