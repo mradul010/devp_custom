@@ -95,23 +95,18 @@ function show_price_dialog(frm, item, data, allow_other_button=false, is_other_p
         in_place_edit: false,
         fields: [
             {
-                label: 'Document',
-                fieldname: 'document',
-                fieldtype: 'Data',
-                in_list_view: 1,
-                read_only: 1
-            },
-            {
-                label: 'Date',
-                fieldname: 'posting_date',
-                fieldtype: 'Date',
-                in_list_view: 1,
-                read_only: 1
-            },
-            {
-                label: 'Party',
+                label: 'Customer',
                 fieldname: 'customer',
                 fieldtype: 'Data',
+                width: 300,
+                in_list_view: 1,
+                read_only: 1
+            },
+            {
+                label: 'Qty',
+                fieldname: 'qty',
+                fieldtype: 'Float',
+                width: 110,
                 in_list_view: 1,
                 read_only: 1
             },
@@ -119,6 +114,47 @@ function show_price_dialog(frm, item, data, allow_other_button=false, is_other_p
                 label: 'Rate',
                 fieldname: 'rate',
                 fieldtype: 'Currency',
+                width: 130,
+                in_list_view: 1,
+                read_only: 1
+            },
+            {
+                label: 'Amount',
+                fieldname: 'amount',
+                fieldtype: 'Currency',
+                width: 170,
+                in_list_view: 1,
+                read_only: 1
+            },
+            {
+                label: 'Date',
+                fieldname: 'posting_date',
+                fieldtype: 'Date',
+                width: 120,
+                in_list_view: 1,
+                read_only: 1
+            },
+            {
+                label: 'Type',
+                fieldname: 'doc_type',
+                fieldtype: 'Data',
+                width: 150,
+                in_list_view: 1,
+                read_only: 1
+            },
+            {
+                label: 'Document',
+                fieldname: 'document',
+                fieldtype: 'Data',
+                width: 160,
+                in_list_view: 1,
+                read_only: 1
+            },
+            {
+                label: 'Currency',
+                fieldname: 'currency',
+                fieldtype: 'Data',
+                width: 100,
                 in_list_view: 1,
                 read_only: 1
             }
@@ -129,7 +165,7 @@ function show_price_dialog(frm, item, data, allow_other_button=false, is_other_p
     const title_extra = is_other_party ? ' (from other parties)' : '';
     const dialog_args = {
         title: `${item.item_code} — Last Selling Prices${title_extra}`,
-        size: 'large',
+        size: 'extra-large',
         fields: fields,
         primary_action_label: 'Select',
         primary_action: function() {
@@ -198,10 +234,12 @@ function show_price_dialog(frm, item, data, allow_other_button=false, is_other_p
     const dialog = new frappe.ui.Dialog(dialog_args);
 
     dialog.show();
+    style_last_price_dialog(dialog);
 
     // auto-select first row for convenience
     try {
         const grid = dialog.fields_dict.prices.grid;
+        if (grid && grid.wrapper) grid.wrapper.scrollLeft(0);
         if (grid && grid.grid_rows && grid.grid_rows.length) {
             const firstRow = grid.grid_rows[0];
             if (firstRow && firstRow.row_select_checkbox) {
@@ -221,8 +259,26 @@ function show_price_dialog(frm, item, data, allow_other_button=false, is_other_p
                 document: r.invoice || r.order || r.name || '',
                 posting_date: r.posting_date || r.transaction_date || r.date || '',
                 customer: r.customer || r.party || '',
-                rate: r.rate || r.price || 0
+                qty: r.qty || 0,
+                rate: r.rate || r.price || 0,
+                amount: r.amount || 0,
+                doc_type: r.doc_type || '',
+                currency: r.currency || ''
             };
+        });
+    }
+
+    function style_last_price_dialog(dialog) {
+        const $wrapper = dialog.$wrapper;
+        $wrapper.addClass('devp-last-selling-prices-dialog');
+        $wrapper.find('.modal-dialog').css({ width: '90vw', maxWidth: '90vw' });
+        $wrapper.find('.form-grid-container').css('overflow-x', 'auto');
+        $wrapper.find('.form-grid').css('min-width', '1240px');
+        $wrapper.find("[data-fieldname='customer'] .static-area").css({
+            whiteSpace: 'normal', overflow: 'visible', textOverflow: 'clip', overflowWrap: 'anywhere'
+        });
+        $wrapper.find("[data-fieldname='qty'], [data-fieldname='rate'], [data-fieldname='amount']").css({
+            whiteSpace: 'nowrap'
         });
     }
 }

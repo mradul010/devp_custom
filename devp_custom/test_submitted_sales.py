@@ -347,6 +347,29 @@ class TestSubmittedSales(IntegrationTestCase):
         note.reload()
         self.assertFalse(note.items[0].batch_no)
 
+    def test_informational_only_batched_delivery_note_posts_no_stock(self):
+        """A deliberate informational-only mode must not create an SLE/bundle."""
+        item = self.make_item(batched=True)
+        batch = self.make_batch(item)
+        batch.available_batch_qty = 1
+        batch.save()
+
+        note = self.make_voucher("Delivery Note", item)
+        # Match the Desk workflow: the user selects the allowance batch, and
+        # draft routing marks the document as informational-only.
+        note.custom_informational_only = 0
+        note.items[0].batch_no = batch.name
+        note.insert().submit().reload()
+
+        self.assertEqual(note.docstatus, 1)
+        self.assertTrue(note.custom_informational_only)
+        self.assertEqual(note.items[0].get(INFORMATIONAL_BATCH), batch.name)
+        self.assertFalse(note.items[0].batch_no)
+        self.assertFalse(note.items[0].serial_and_batch_bundle)
+        self.assertFalse(self.ledger(note)["Stock Ledger Entry"])
+
+        note.cancel()
+
     def test_informational_details_stay_bound_to_invoice_and_item_row(self):
         item = self.make_item()
         batch_item = self.make_item(batched=True)

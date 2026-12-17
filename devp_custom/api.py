@@ -545,10 +545,10 @@ def _row_stock_qty(it):
     cf = float(getattr(it, "conversion_factor", 1) or 1)
     return float(it.qty or 0) * cf
 
-def _collect_requested_by_batch(doc):
+def _collect_requested_by_batch(doc, fieldname="batch_no"):
     by_batch = defaultdict(float)
     for it in (doc.items or []):
-        bno = getattr(it, "batch_no", None)
+        bno = getattr(it, fieldname, None)
         if not bno:
             continue
         q = _row_stock_qty(it)
@@ -557,11 +557,17 @@ def _collect_requested_by_batch(doc):
     return by_batch
 
 def validate_available_qty(doc, method=None):
-    """Validate the custom allowance only for stock-updating Sales Invoices."""
-    if not _is_stock_affecting(doc):
+    """Validate custom allowance for SI stock rows and DN informational rows."""
+    if doc.doctype == "Delivery Note":
+        # Delivery Note physical stock remains ERPNext-owned.  A batch routed
+        # to the informational field is checked against the independent
+        # allowance, without changing stock ledgers or bundles.
+        req = _collect_requested_by_batch(doc, "custom_informational_batch_no")
+    elif _is_stock_affecting(doc):
+        req = _collect_requested_by_batch(doc)
+    else:
         return
 
-    req = _collect_requested_by_batch(doc)
     if not req:
         return
 
@@ -586,10 +592,14 @@ def validate_available_qty(doc, method=None):
 
     if violations:
         lines = "\n".join([f"- {b} needs {needed} but only {avail} available" for b, needed, avail in violations])
-        # frappe.throw(
-        #     _("Batch availability check failed. Please adjust quantities:\n{0}").format(lines),
-        #     title=_("Insufficient Available Batch Quantity"),
-        # )
+        # This custom condition is intentionally enforced only for Delivery
+        # Note informational allocations. Sales Invoice behavior remains as
+        # previously configured.
+        if doc.doctype == "Delivery Note":
+            frappe.throw(
+                _("Insufficient Available Batch Qty:\n{0}").format(lines),
+                title=_("Insufficient Available Batch Quantity"),
+            )
 
 def _get_row_batch_no(row):
     # Works for dict-like rows and object-like rows

@@ -122,7 +122,9 @@ doc_events = {
             "devp_custom.informational_batch_reference.validate_references",
         ],
         "before_submit": [
+            "devp_custom.submitted_sales.route_available_batch_references",
             "devp_custom.api.validate_available_qty",
+            "devp_custom.submitted_sales.validate_delivery_note_batch_allocation",
             "devp_custom.submitted_sales.set_draft_batch_dates",
         ],
         "on_submit": "devp_custom.api.consume_available_qty",

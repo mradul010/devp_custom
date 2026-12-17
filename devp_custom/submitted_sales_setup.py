@@ -210,6 +210,13 @@ def configure_batch_fields():
             # historical data, but never present it as the stock batch.
             set_property(meta, INFORMATIONAL_BATCH, "hidden", 1, "Check", explicit=True)
             set_property(meta, INFORMATIONAL_BATCH, "in_list_view", 0, "Check", explicit=True)
+            # The standard Delivery Note Item batch field is the physical
+            # allocation column. Keep it visible in the main grid for both
+            # draft and submitted documents; this does not alter its query or
+            # stock validation behavior.
+            set_property(meta, "batch_no", "hidden", 0, "Check", explicit=True)
+            set_property(meta, "batch_no", "in_list_view", 1, "Check", explicit=True)
+            set_property(meta, "batch_no", "columns", 2, "Int", explicit=True)
         # Delivery Note batch_no is the physical allocation field.  It must
         # remain visible in both draft and submitted documents; submitted
         # replacement is routed through Posted Batch Correction rather than
@@ -250,6 +257,21 @@ def install():
                 description="Record local transporter, receipt number and date, vehicle, mode or driver details here. This field is for internal records.",
             ),
         ]
+        if doctype == "Delivery Note":
+            fields[doctype].append(
+                dict(
+                    fieldname="custom_informational_only",
+                    label="Informational Only (No Stock Posting)",
+                    fieldtype="Check",
+                    insert_after="is_return",
+                    no_copy=1,
+                    allow_on_submit=0,
+                    description=(
+                        "Explicitly submit this Delivery Note without inventory movement. "
+                        "Do not use with Sales Orders, Pick Lists, returns or packed items."
+                    ),
+                )
+            )
         if not parent_meta.has_field("transporter_info"):
             fields[doctype].pop()
         if parent_meta.has_field("custom_terms_revision_reason"):

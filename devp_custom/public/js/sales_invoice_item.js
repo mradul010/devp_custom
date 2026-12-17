@@ -73,14 +73,14 @@
             cannot_delete_rows: true,
             in_place_edit: false,
             fields: [
-                { label: __('Date'),     fieldname: 'posting_date', fieldtype: 'Date',     in_list_view: 1, read_only: 1 },
-                { label: __('Type'),     fieldname: 'doc_type',     fieldtype: 'Data',     in_list_view: 1, read_only: 1 },
-                { label: __('Document'), fieldname: 'document',     fieldtype: 'Data',     in_list_view: 1, read_only: 1 },
-                { label: __('Customer'), fieldname: 'customer',     fieldtype: 'Data',     in_list_view: 1, read_only: 1 },
-                { label: __('Qty'),      fieldname: 'qty',          fieldtype: 'Float',    in_list_view: 1, read_only: 1 },
-                { label: __('Rate'),     fieldname: 'rate',         fieldtype: 'Currency', in_list_view: 1, read_only: 1 },
-                { label: __('Amount'),   fieldname: 'amount',       fieldtype: 'Currency', in_list_view: 1, read_only: 1 },
-                { label: __('Currency'), fieldname: 'currency',     fieldtype: 'Data',     in_list_view: 1, read_only: 1 }
+                { label: __('Customer'), fieldname: 'customer',     fieldtype: 'Data',     width: 300, in_list_view: 1, read_only: 1 },
+                { label: __('Qty'),      fieldname: 'qty',          fieldtype: 'Float',    width: 110, in_list_view: 1, read_only: 1 },
+                { label: __('Rate'),     fieldname: 'rate',         fieldtype: 'Currency', width: 130, in_list_view: 1, read_only: 1 },
+                { label: __('Amount'),   fieldname: 'amount',       fieldtype: 'Currency', width: 170, in_list_view: 1, read_only: 1 },
+                { label: __('Date'),     fieldname: 'posting_date', fieldtype: 'Date',     width: 120, in_list_view: 1, read_only: 1 },
+                { label: __('Type'),     fieldname: 'doc_type',     fieldtype: 'Data',     width: 150, in_list_view: 1, read_only: 1 },
+                { label: __('Document'), fieldname: 'document',     fieldtype: 'Data',     width: 160, in_list_view: 1, read_only: 1 },
+                { label: __('Currency'), fieldname: 'currency',     fieldtype: 'Data',     width: 100, in_list_view: 1, read_only: 1 }
             ],
             data: rows
         }];
@@ -88,7 +88,7 @@
         const title_suffix = is_other_party ? ' (' + __('all customers') + ')' : '';
         const dialog_args = {
             title: item.item_code + ' — ' + __('Last Selling Prices') + title_suffix,
-            size: 'large',
+            size: 'extra-large',
             fields: fields,
             primary_action_label: __('Use This Rate'),
             primary_action: function () {
@@ -143,16 +143,32 @@
 
         const dialog = new frappe.ui.Dialog(dialog_args);
         dialog.show();
+        style_last_price_dialog(dialog);
 
         // Auto-select first row for convenience
         try {
             const grid = dialog.fields_dict.prices.grid;
+            if (grid && grid.wrapper) grid.wrapper.scrollLeft(0);
             if (grid && grid.grid_rows && grid.grid_rows[0] && grid.grid_rows[0].row_select_checkbox) {
                 grid.grid_rows[0].row_select_checkbox.click();
             }
         } catch (e) {
             console.warn('Auto-select first row failed', e);
         }
+    }
+
+    function style_last_price_dialog(dialog) {
+        const $wrapper = dialog.$wrapper;
+        $wrapper.addClass('devp-last-selling-prices-dialog');
+        $wrapper.find('.modal-dialog').css({ width: '90vw', maxWidth: '90vw' });
+        $wrapper.find('.form-grid-container').css('overflow-x', 'auto');
+        $wrapper.find('.form-grid').css('min-width', '1240px');
+        $wrapper.find("[data-fieldname='customer'] .static-area").css({
+            whiteSpace: 'normal', overflow: 'visible', textOverflow: 'clip', overflowWrap: 'anywhere'
+        });
+        $wrapper.find("[data-fieldname='qty'], [data-fieldname='rate'], [data-fieldname='amount']").css({
+            whiteSpace: 'nowrap'
+        });
     }
 
     function map_rows(raw) {

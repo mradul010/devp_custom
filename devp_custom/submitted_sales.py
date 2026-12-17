@@ -83,6 +83,171 @@ def apply_customer_item_names(doc, method=None):
     return apply_mapping(doc, method)
 
 
+def route_available_batch_references(doc, method=None):
+    """Keep allowance-only Delivery Note batches out of physical stock posting.
+
+    The custom batch dropdown is intentionally driven by ``available_batch_qty``.
+    A selected batch can therefore have no warehouse stock.  Such a selection is
+    an informational reference; leaving it in ``batch_no`` would make ERPNext's
+    Serial and Batch Bundle validator post it physically and raise a legitimate
+    negative-stock error.  Batches with physical stock are left untouched.
+    """
+    if doc.doctype != "Delivery Note":
+        return
+
+    action = getattr(doc, "_action", None)
+    is_draft = doc.docstatus == 0
+    is_submitting = doc.docstatus == 1 and action == "submit"
+    if not (is_draft or is_submitting):
+        return
+    # The reference selector lives on Delivery Note Item, not on the parent
+    # Delivery Note.  Checking the parent meta here made this function return
+    # before routing the allowance-only batch out of the physical stock path.
+    if not frappe.get_meta("Delivery Note Item").has_field(INFORMATIONAL_BATCH):
+        return
+
+    from erpnext.stock.doctype.batch.batch import get_batch_qty
+
+    # A normal Desk user selects the allowance batch in the existing Batch
+    # column; there is no second hidden server operation.  For a draft whose
+    # rows are exclusively allowance-only (and have no physical bundle), mark
+    # the document as the explicit non-stock mode so the subsequent Submit
+    # request follows the same path as the tested backend workflow.
+    if doc.docstatus == 0 and not doc.get("custom_informational_only"):
+        candidate_rows = [row for row in doc.items if row.get("batch_no")]
+        can_auto_mark = bool(candidate_rows) and not any(
+            row.get("serial_and_batch_bundle") for row in doc.items
+        )
+        for row in candidate_rows:
+            required = flt(row.get("stock_qty") or row.get("qty"))
+            physical = flt(get_batch_qty(row.batch_no, row.warehouse)) if row.get("warehouse") else 0
+            allowance = flt(frappe.db.get_value("Batch", row.batch_no, "available_batch_qty"))
+            if physical >= required or allowance < required:
+                can_auto_mark = False
+                break
+        if can_auto_mark:
+            doc.set("custom_informational_only", 1)
+
+    for row in doc.items:
+        batch_no = row.get("batch_no")
+        if not batch_no or not row.get("warehouse"):
+            continue
+
+        if doc.get("custom_informational_only"):
+            required = flt(row.get("stock_qty") or row.get("qty"))
+            allowance = flt(frappe.db.get_value("Batch", batch_no, "available_batch_qty"))
+            if allowance < required:
+                frappe.throw(_(
+                    "Insufficient Available Batch Qty for Batch '{0}'. "
+                    "Available: {1}, Required: {2}."
+                ).format(batch_no, allowance, required), title=_("Insufficient Available Batch Quantity"))
+            row.set(INFORMATIONAL_BATCH, batch_no)
+            row.set("batch_no", None)
+            row.set("serial_and_batch_bundle", None)
+            row.set("use_serial_batch_fields", 0)
+            set_batch_dates(row, batch_no)
+            continue
+
+        required = flt(row.get("stock_qty") or row.get("qty"))
+        physical_qty = flt(get_batch_qty(batch_no, row.warehouse))
+        if physical_qty >= required:
+            continue
+
+        allowance = flt(frappe.db.get_value("Batch", batch_no, "available_batch_qty"))
+        if allowance < required:
+            frappe.throw(_(
+                "Insufficient Available Batch Qty for Batch '{0}'. "
+                "Available: {1}, Required: {2}."
+            ).format(batch_no, allowance, required), title=_("Insufficient Available Batch Quantity"))
+
+        row.set(INFORMATIONAL_BATCH, batch_no)
+        row.set("batch_no", None)
+        # Keep the informational allowance separate from the physical stock
+        # allocation.  A legitimate bundle may already contain a different
+        # physical batch (for example one selected from a Pick List); preserve
+        # that bundle instead of deleting it.
+        bundle = row.get("serial_and_batch_bundle")
+        bundle_batches = set()
+        if bundle:
+            bundle_batches = set(
+                frappe.get_all(
+                    "Serial and Batch Entry",
+                    filters={"parent": bundle, "batch_no": ("is", "set")},
+                    pluck="batch_no",
+                )
+            )
+
+        if bundle_batches - {batch_no}:
+            row.set("use_serial_batch_fields", 0)
+            set_batch_dates(row, batch_no)
+            continue
+
+        # A stock Delivery Note still needs a real physical bundle.  Do not
+        # let it proceed to Stock Ledger Entry creation with neither a batch
+        # nor a bundle: that only moves the failure from negative-batch stock
+        # to ERPNext's mandatory Serial/Batch Bundle validation.
+        if is_submitting:
+            frappe.throw(_(
+                "Batch '{0}' has Available Batch Qty but no physical stock "
+                "allocation for Item {1}. Select a physical batch or create "
+                "the required stock receipt/reconciliation before submitting."
+            ).format(batch_no, row.item_code), title=_("Physical Batch Allocation Required"))
+
+        # Draft-only references must not leave a local bundle containing the
+        # allowance batch, because that bundle would be posted as physical
+        # stock if the row is later submitted without a valid allocation.
+        if bundle:
+            row.set("serial_and_batch_bundle", None)
+
+        # ERPNext auto-picks an outward bundle when this flag remains enabled
+        # even with no batch_no. Disable that draft-only physical path.
+        row.set("use_serial_batch_fields", 0)
+        set_batch_dates(row, batch_no)
+
+
+def validate_delivery_note_batch_allocation(doc, method=None):
+    """Keep allowance-only references out of newly-created physical bundles.
+
+    Runs after ERPNext's normal Delivery Note validation, which may create a
+    draft bundle from a Pick List, and before ``on_submit`` posts stock. Only
+    an unsubmitted bundle whose entries contain the informational Batch is
+    detached. Existing physical bundles with different batches are preserved.
+    """
+    if doc.doctype != "Delivery Note":
+        return
+    action = getattr(doc, "_action", None)
+    if not (doc.docstatus == 0 or (doc.docstatus == 1 and action == "submit")):
+        return
+
+    for row in doc.items:
+        informational = row.get(INFORMATIONAL_BATCH)
+        if not informational:
+            continue
+
+        bundle = row.get("serial_and_batch_bundle")
+        if not bundle:
+            row.set("use_serial_batch_fields", 0)
+            continue
+
+        bundle_docstatus = frappe.db.get_value("Serial and Batch Bundle", bundle, "docstatus")
+        if bundle_docstatus not in (0, None):
+            continue
+
+        entries = frappe.get_all(
+            "Serial and Batch Entry",
+            filters={"parent": bundle},
+            pluck="batch_no",
+        )
+        # If the bundle also contains another batch, that other batch is the
+        # legitimate physical allocation and must remain attached.  Detach
+        # only a draft bundle made exclusively from the informational batch.
+        if informational not in entries or any(batch != informational for batch in entries):
+            continue
+
+        row.set("serial_and_batch_bundle", None)
+        row.set("use_serial_batch_fields", 0)
+
+
 def batch_reference_field(doc, row):
     if not row.item_code:
         return None
@@ -118,6 +283,48 @@ def has_reported_transport(doc):
 
 
 class SubmittedTransport:
+    def _informational_only_delivery(self):
+        return self.doctype == "Delivery Note" and bool(self.get("custom_informational_only"))
+
+    def validate(self):
+        if self._informational_only_delivery():
+            if self.get("is_return") or self.get("packed_items"):
+                frappe.throw(_(
+                    "Informational-only Delivery Notes cannot be returns or contain packed items."
+                ))
+            if any(row.get("against_sales_order") or row.get("against_pick_list") for row in self.items):
+                frappe.throw(_(
+                    "Informational-only Delivery Notes cannot be linked to a Sales Order or Pick List."
+                ))
+            if any(row.get("serial_and_batch_bundle") for row in self.items):
+                frappe.throw(_(
+                    "Informational-only Delivery Notes cannot contain a Serial and Batch Bundle."
+                ))
+        # Run before ERPNext's Delivery Note validation creates/validates the
+        # Serial and Batch Bundle.  This is deliberately limited to drafts;
+        # submitted physical corrections use the existing amendment workflow.
+        if self.doctype == "Delivery Note":
+            route_available_batch_references(self)
+        result = super().validate()
+        if self.doctype == "Delivery Note":
+            validate_delivery_note_batch_allocation(self)
+        return result
+
+    def update_stock_ledger(self, *args, **kwargs):
+        if self._informational_only_delivery():
+            return
+        return super().update_stock_ledger(*args, **kwargs)
+
+    def make_gl_entries(self, *args, **kwargs):
+        if self._informational_only_delivery():
+            return
+        return super().make_gl_entries(*args, **kwargs)
+
+    def repost_future_sle_and_gle(self, *args, **kwargs):
+        if self._informational_only_delivery():
+            return
+        return super().repost_future_sle_and_gle(*args, **kwargs)
+
     def set_fetch_from_value(self, doctype, df, values):
         # Do not let unrelated updates refresh reported values from Supplier or Driver.
         previous = self.get_doc_before_save()
@@ -283,6 +490,15 @@ def load_batch_allocations(doc, method=None):
             continue
         batches = allocation.batches
         set_batch_dates(row, batches[0] if len(batches) == 1 else None)
+        # Stock items are treated as allocation candidates even when an
+        # informational-only Delivery Note intentionally has no SLE/bundle.
+        # In that case the scalar informational reference is still the
+        # authoritative display source after reload.
+        if doc.doctype == "Delivery Note" and not batches and row.get(INFORMATIONAL_BATCH):
+            reference_details[row.name] = [
+                {"fieldname": INFORMATIONAL_BATCH, **batch_details(row.get(INFORMATIONAL_BATCH))}
+            ]
+            set_batch_dates(row, row.get(INFORMATIONAL_BATCH))
         # A Delivery Note may have both a posted physical allocation and
         # independent informational references.  Keep the two sources
         # separate while loading the submitted form; physical allocation
@@ -327,7 +543,7 @@ def show_posted_batches_in_print(doc, method=None, print_settings=None):
         return
     allocations = batch_allocations(doc)
     for row in doc.items:
-        if row.name in allocations:
+        if row.name in allocations and allocations[row.name].batches:
             batches = allocations[row.name].batches
             row.batch_no = ", ".join(batches)
             set_batch_dates(row, batches[0] if len(batches) == 1 else None)
@@ -429,7 +645,16 @@ def validate_submitted_edit(doc, method=None):
                 if informational_batch:
                     validate_batch_reference(doc, row, informational_batch, item_code)
             posted = allocations[row.name].batches
-            set_batch_dates(row, posted[0] if len(posted) == 1 else None)
+            if posted:
+                set_batch_dates(row, posted[0] if len(posted) == 1 else None)
+            elif doc.doctype == "Delivery Note" and changed == {INFORMATIONAL_BATCH}:
+                # Stock-item rows can have an empty allocation marker when
+                # submitted in informational-only mode. Preserve the dates
+                # for the persisted informational reference instead of
+                # clearing them as though a physical allocation changed.
+                set_batch_dates(row, row.get(INFORMATIONAL_BATCH))
+            else:
+                set_batch_dates(row, None)
         else:
             field = batch_reference_field(previous, old_row)
             if changed.difference({field}):

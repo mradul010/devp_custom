@@ -136,6 +136,26 @@
 
     async function correct_submitted_physical_batch(frm, cdt, cdn, execute = false) {
         const row = locals[cdt]?.[cdn];
+        // In the explicit non-stock mode, the visible Batch column is a
+        // convenience selector for the informational reference.  Never send
+        // that value through the physical posted-batch correction path.
+        if (
+            row && frm.doctype === "Delivery Note" && frm.doc.docstatus === 1 &&
+            frm.doc.custom_informational_only
+        ) {
+            const selected = batch_name(row.batch_no);
+            if (!selected || row.__devp_informational_batch_sync) return;
+            row.__devp_informational_batch_sync = true;
+            try {
+                await frappe.model.set_value(cdt, cdn, "custom_informational_batch_no", selected);
+                await frappe.model.set_value(cdt, cdn, "batch_no", null);
+                await fetch_batch_dates(frm, cdt, cdn);
+                sync_delivery_batch_editor_display(frm, row);
+            } finally {
+                delete row.__devp_informational_batch_sync;
+            }
+            return;
+        }
         if (!row || frm.doctype !== "Delivery Note" || frm.doc.docstatus !== 1 || row.__devp_batch_correction) {
             return fetch_batch_dates(frm, cdt, cdn);
         }
@@ -319,6 +339,19 @@
                 await frappe.model.set_value(row.doctype, row.name, stored_reference, null);
             } else {
                 frappe.model.clear_doc(reference.doctype, reference.name);
+                // A Delivery Note can retain the legacy scalar alongside the
+                // authoritative child row. Clear that scalar and its date
+                // snapshot when removing the same reference so it cannot be
+                // restored on reload.
+                if (row[stored_reference] === reference.batch_no) {
+                    await frappe.model.set_value(row.doctype, row.name, {
+                        [stored_reference]: null,
+                        batch_manufacturing_date: row.batch_manufacturing_date && !row.batch_no
+                            ? null : row.batch_manufacturing_date,
+                        batch_expiry_date: row.batch_expiry_date && !row.batch_no
+                            ? null : row.batch_expiry_date,
+                    });
+                }
             }
         }
 
@@ -441,6 +474,63 @@
         grid.set_column_disp(stored_reference, false);
     }
 
+    function configure_delivery_batch_columns(frm) {
+        if (frm.doctype !== "Delivery Note") return;
+        const grid = frm.fields_dict.items?.grid;
+        if (!grid) return;
+        // Keep the standard physical field available in the original grid,
+        // expanded row and Configure Columns UI in every document mode.
+        grid.update_docfield_property("batch_no", "hidden", 0);
+        grid.update_docfield_property("batch_no", "in_list_view", 1);
+        grid.update_docfield_property(stored_reference, "hidden", 1);
+        grid.update_docfield_property(stored_reference, "in_list_view", 0);
+        grid.refresh();
+    }
+
+    function get_display_batch_no(row, frm) {
+        if (frm?.doc?.custom_informational_only) {
+            return row?.custom_informational_batch_no || "";
+        }
+        return row?.batch_no || "";
+    }
+
+    function install_delivery_batch_grid_formatter() {
+        const grid = cur_frm?.fields_dict?.items?.grid;
+        const sample_row = grid?.grid_rows?.find((row) => row?.doc);
+        const GridRow = frappe.ui.form?.GridRow;
+        const prototype = GridRow?.prototype || (sample_row && Object.getPrototypeOf(sample_row));
+        if (!prototype || prototype.__devp_batch_display_formatter) return;
+
+        const original = prototype._format_static_value;
+        if (typeof original !== "function") return;
+
+        prototype._format_static_value = function (value, df, doc) {
+            if (
+                this.frm?.doctype === "Delivery Note" &&
+                (df?.parent === "Delivery Note Item" || doc?.doctype === "Delivery Note Item") &&
+                df?.fieldname === "batch_no"
+            ) {
+                const display_batch_no = Number(this.frm.doc.custom_informational_only) === 1
+                    ? (doc?.custom_informational_batch_no || "")
+                    : (doc?.batch_no || "");
+                value = display_batch_no;
+            }
+            return original.call(this, value, df, doc);
+        };
+        prototype.__devp_batch_display_formatter = true;
+    }
+
+    function sync_delivery_batch_editor_display(frm, row) {
+        if (!row || frm.doctype !== "Delivery Note" || !Number(frm.doc.custom_informational_only)) return;
+        const grid_row = frm.fields_dict.items?.grid?.grid_rows_by_docname?.[row.name];
+        const control = grid_row?.grid_form?.fields_dict?.batch_no;
+        if (!control?.$input) return;
+        const display_batch_no = Number(frm.doc.custom_informational_only) === 1
+            ? (row.custom_informational_batch_no || "")
+            : (row.batch_no || "");
+        control.$input.val(display_batch_no);
+    }
+
     function render_reference_details(details) {
         return details.map((batch) => {
             const fields = [
@@ -458,15 +548,14 @@
         if (!field) return;
         const allocation = allocations(frm)[row.name];
         const saved = frm.doc.__onload?.devp_informational_batch_details?.[row.name] || [];
-        const posted = allocation?.show
+        const posted = allocation?.show && allocation.batches?.length
             ? `<strong>${escape(__("Posted Batches"))}</strong><div>${posted_batch_summary(allocation, row)}</div>`
             : "";
         const additional = render_reference_details(row_references(frm, row));
         if (frm.doctype === "Delivery Note") {
-            // Delivery Note rows display the physical allocation here. Any
-            // historical informational references remain available to print
-            // and audit code, but are not presented as the physical batch.
-            field.html(posted);
+            // Physical allocations and informational-only references share
+            // this existing details cell without conflating their fields.
+            field.html([posted, additional, render_reference_details(saved)].filter(Boolean).join("<hr class=\"my-2\">") );
             return;
         }
         if (allocation) {
@@ -496,7 +585,11 @@
 
     async function fetch_batch_dates(frm, cdt, cdn) {
         const row = locals[cdt][cdn];
-        if (!row || allocations(frm)[cdn]) return;
+        const allocation = allocations(frm)[cdn];
+        // An informational-only stock item can have an empty allocation
+        // marker. It must still fetch and persist dates from the informational
+        // Batch; only a real physical allocation should short-circuit here.
+        if (!row || (allocation && allocation.batches?.length)) return;
 
         const item = row.item_code;
         const fieldname = reference_field(frm, row);
@@ -586,6 +679,9 @@
             enable_submitted_item_fields(frm);
             refresh_batch_button(frm);
             hide_delivery_informational_field(frm);
+            configure_delivery_batch_columns(frm);
+            install_delivery_batch_grid_formatter();
+            frm.fields_dict.items?.grid?.refresh();
             install_physical_batch_save_interceptor(frm);
             if (frm.doctype === "Delivery Note") {
                 // This query belongs to the informational Link. ERPNext's
@@ -606,6 +702,9 @@
                 frappe.throw(__("Physical Batch Correction is in progress. Please wait for the corrected document to open."));
             }
         },
+        custom_informational_only(frm) {
+            configure_delivery_batch_columns(frm);
+        },
     });
 
     frappe.ui.form.on(child, {
@@ -621,7 +720,17 @@
             });
         },
         batch_no: correct_submitted_physical_batch,
-        custom_informational_batch_no: fetch_batch_dates,
+        custom_informational_batch_no(frm, cdt, cdn) {
+            const request = fetch_batch_dates(frm, cdt, cdn);
+            if (frm.doctype === "Delivery Note") {
+                return Promise.resolve(request).then(() => {
+                    install_delivery_batch_grid_formatter();
+                    frm.fields_dict.items?.grid?.refresh();
+                    sync_delivery_batch_editor_display(frm, locals[cdt]?.[cdn]);
+                });
+            }
+            return request;
+        },
         serial_and_batch_bundle: fetch_batch_dates,
         items_remove(frm, cdt, cdn) {
             for (const ref of row_references(frm, { name: cdn })) {
@@ -630,7 +739,9 @@
             if (frm.doctype === "Delivery Note") refresh_batch_button(frm);
         },
         form_render(frm, cdt, cdn) {
-            render_batch_details(frm, locals[cdt][cdn]);
+            const row = locals[cdt][cdn];
+            render_batch_details(frm, row);
+            sync_delivery_batch_editor_display(frm, row);
         },
     });
 })();
